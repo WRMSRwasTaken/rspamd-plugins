@@ -22,6 +22,9 @@ The addresses are also added to the links of the message: Rspamd does not look
 at them in HTML files. This is why the check is a prefilter: url_redirector and
 the DNS lists (SURBL, URIBL...) run later and check them like any other link.
 
+What the search has found is kept for the time the message is processed, so
+that gpt_custom does not search the same files again (see scan_source()).
+
 Tests: custom-remote-script/test/remote_script_test.lua
 ]] --
 
@@ -2931,14 +2934,17 @@ end
 -- Searches the source of a file (rspamd_text), its base64 data and the strings
 -- its scripts put together. `limits` holds what is left of the limits of the
 -- message. Calls add(src) for scripts, add_refresh(address, usual) for meta
--- refresh tags and add_redirect(address) for redirects by a script
-local function scan_source(content, limits, add, add_refresh, add_redirect)
+-- refresh tags and add_redirect(address) for redirects by a script.
+-- limits.searched[key] is set for gpt_custom: what was found, and the limits it
+-- was found with
+local function scan_source(key, content, limits, add, add_refresh, add_redirect)
   if not content or content:len() == 0 or limits.bytes <= 0 then
     return
   end
   local source = content:span(1, math.min(content:len(), limits.bytes)):str()
   limits.bytes = limits.bytes - #source
   local found = unpack_source(source, limits.blobs, limits.rounds)
+  limits.searched[key] = { found = found, bytes = #source, max_blobs = limits.blobs }
   limits.blobs = limits.blobs - #found.blobs
 
   scan_script_tags(source, add)
@@ -3002,7 +3008,7 @@ local function check_svg(part, data, limits, add, add_refresh, add_redirect)
       count_and_add(resource.url)
     end
   end
-  scan_source(svg_source(part), limits, count_and_add, add_refresh, add_redirect)
+  scan_source('svg' .. part:get_id(), svg_source(part), limits, count_and_add, add_refresh, add_redirect)
 
   -- Counted by the reader but not found: in an SVG inside the SVG, or after
   -- many resources
@@ -3071,6 +3077,7 @@ local function remote_script_check(task)
     bytes = settings.max_scan_bytes,
     blobs = settings.max_base64_blobs,
     rounds = { left = MAX_ROUNDS },
+    searched = {},
   }
 
   -- Hosts HTML_META_REFRESH_URL is inserted for. It only reads HTML files
@@ -3091,7 +3098,7 @@ local function remote_script_check(task)
       local text_part = part:get_text()
       if text_part and text_part:is_html() then
         check_html(text_part, add, add_refresh)
-        scan_source(text_part:get_content('raw_utf'), limits, add, add_html_refresh, add_redirect)
+        scan_source('html' .. part:get_id(), text_part:get_content('raw_utf'), limits, add, add_html_refresh, add_redirect)
       end
 
       local data = lua_content.get_specific(part, task)
@@ -3111,6 +3118,10 @@ local function remote_script_check(task)
         check_html(text_part, add, add_refresh)
       end
     end
+  end
+
+  if next(limits.searched) then
+    task:cache_set('remote_script_searched', limits.searched)
   end
 
   if unlisted then

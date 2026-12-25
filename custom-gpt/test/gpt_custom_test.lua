@@ -593,6 +593,10 @@ local function make_task(spec)
   function task:get_uid() return 'uid' end
   function task:get_ev_base() return {} end
   function task:insert_result(sym, w) self.results[sym] = w end
+  -- spec.searched: what remote_script has kept
+  function task:cache_get(key)
+    return key == 'remote_script_searched' and spec and spec.searched or nil
+  end
   function task:set_pre_result(r) self.pre_result = r end
   function task:add_timer(t, cb) self.timers[#self.timers + 1] = { at = S.clock + t, cb = cb } end
   return task
@@ -1097,6 +1101,37 @@ tests['busy mail waits for a free slot, then gives up'] = function()
   check(c.results.GPT_BUSY == 1.0, 'third mail busy after busy_wait')
   check(c.pre_result and c.pre_result.action == 'soft reject', 'busy action applied')
   check(#c.timers == 0, 'no timer left')
+end
+
+tests['the search of remote_script is used if it covers enough'] = function()
+  local source = '<script>eval(atob("' .. SMUGGLED .. '"))</script>'
+  local function search(blobs, bytes, max_blobs)
+    local found = { blobs = {}, strings = {}, srcs = { 'https://kept.example/x.js' }, redirects = {}, opened = {}, sent = {} }
+    for i = 1, blobs do found.blobs[i] = '<p>x</p>' end
+    return { found = found, bytes = bytes, max_blobs = max_blobs }
+  end
+  -- Own search: the link in the base64 data. Kept search: another script
+  local function used(spec)
+    local r, msg = listed_scripts(spec)
+    local own = contains(msg, 'https://smuggled.example/collect.php')
+    check((r[1] == 'https://kept.example/x.js') ~= own, 'one of both searches is shown')
+    return not own
+  end
+  for what, case in pairs({
+    ['same limits'] = { true, search(0, #source, 5) },
+    ['higher limits'] = { true, search(8, #source + 1, 10) },
+    ['as many blobs as allowed'] = { true, search(5, #source, 5) },
+    ['fewer blobs allowed, but enough'] = { true, search(1, #source, 2) },
+    ['less text'] = { false, search(0, #source - 1, 5) },
+    ['blobs used up'] = { false, search(2, #source, 2) },
+    ['no blobs allowed'] = { false, search(0, #source, 0) },
+  }) do
+    check(used({ html = source, searched = { html2 = case[2] } }) == case[1], 'HTML: ' .. what)
+    check(used({ html = '<p>x</p>', svg = { tag = 'svg' }, svg_source = source, searched = { svg5 = case[2] } }) == case[1],
+      'SVG: ' .. what)
+  end
+  check(not used({ html = source, searched = { html3 = search(0, #source, 5), svg2 = search(0, #source, 5) } }),
+    'search of another file')
 end
 
 tests['busy_wait = 0 is busy at once'] = function()

@@ -173,7 +173,8 @@ end
 
 -- Options of the symbol joined with spaces, '-' if it was not inserted, and
 -- those of the symbols for meta refresh and script redirects. Fourth result:
--- the addresses added to the links of the message
+-- the addresses added to the links of the message, fifth: what is kept for
+-- gpt_custom
 local function run(specs, opts)
   local symbol, refresh_symbol, redirect_symbol = load_plugin(opts or {})
   local parts, texts = {}, {}
@@ -183,8 +184,12 @@ local function run(specs, opts)
       texts[#texts + 1] = html_text(spec.page, make_part(0, { parent = parts[i] }), nil, spec.page_metas)
     end
   end
-  local results, urls = {}, {}
+  local results, urls, kept = {}, {}, nil
   symbol.callback({
+    cache_set = function(_, key, value)
+      assert(key == 'remote_script_searched' and not kept)
+      kept = value
+    end,
     get_parts = function() return parts end,
     get_text_parts = function(_, virtual) return virtual and texts or {} end,
     get_mempool = function() return 'pool' end,
@@ -196,7 +201,7 @@ local function run(specs, opts)
     end,
   })
   return results[symbol.name] or '-', results[refresh_symbol.name] or '-', results[redirect_symbol.name] or '-',
-    #urls > 0 and table.concat(urls, ' ') or '-'
+    #urls > 0 and table.concat(urls, ' ') or '-', kept
 end
 
 local failures = 0
@@ -328,6 +333,20 @@ expect('image data and commented out tags', run({ { scripts = {}, source = '<img
   b64encode('<script src="https://png.example/"></script>') .. '"><!-- <script src="https://old.example/"></script> -->' } }), '-')
 expect('limit of the scan', run({ { scripts = {}, source = string.rep(' ', 200) .. '<script src="https://a.example/"></script>' } },
   { max_scan_bytes = 100 }), '-')
+
+-- What gpt_custom takes over
+local page = '<script>eval(atob("' .. created .. '"))</script>'
+local function kept_search(specs, opts) return (select(5, run(specs, opts))) end
+local kept = kept_search({ { scripts = {}, source = page }, { svg = { tag = 'svg' }, source = page .. ' ' } })
+expect('search kept: HTML', kept.html1.bytes == #page and kept.html1.max_blobs == 10 and
+  #kept.html1.found.blobs == 1 and kept.html1.found.srcs[1], 'https://hidden.example/x.js')
+expect('search kept: SVG', kept.svg2.bytes == #page + 1 and kept.svg2.max_blobs == 9 and
+  kept.svg2.found.srcs[1], 'https://hidden.example/x.js')
+kept = kept_search({ { scripts = {}, source = page }, { scripts = {}, source = page }, { scripts = {}, source = page } },
+  { max_scan_bytes = #page + 20 })
+expect('search kept: cut and left out files', kept.html1.bytes .. ' ' .. kept.html2.bytes .. ' ' .. tostring(kept.html3),
+  #page .. ' 20 nil')
+expect('search kept: nothing searched', kept_search({}), nil)
 
 -- Meta refresh: a symbol of its own, unless HTML_META_REFRESH_URL finds it
 local function redirect(specs, opts)

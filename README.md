@@ -1,7 +1,8 @@
 # Rspamd plugins
 
 Three Lua plugins for [Rspamd](https://rspamd.com). They work without each
-other.
+other. If both custom-remote-script and custom-gpt are loaded, attachments are
+searched for hidden addresses only once.
 
 - **custom-gpt**: asks one model on a local LLM server (llama.cpp or anything
   else with an OpenAI-compatible API) about each message. It also shows the

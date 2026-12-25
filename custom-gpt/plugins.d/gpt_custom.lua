@@ -4226,6 +4226,19 @@ local function unpack_source(source, max_blobs, rounds)
   }
 end
 
+-- What unpack_source() finds in an attachment. If the plugin remote_script is
+-- loaded, it has searched the file already: its result is used, unless its
+-- limits, shared by all files of the message, have left out what these allow.
+-- `key` is "html" or "svg" and the id of the part
+local function unpack_part(task, key, source, max_blobs, rounds)
+  local done = (task:cache_get('remote_script_searched') or E)[key]
+  if done and done.bytes >= #source and (done.max_blobs >= max_blobs or #done.found.blobs < done.max_blobs) then
+    lua_util.debugm(N, task, 'use the search of remote_script for %s', key)
+    return done.found
+  end
+  return unpack_source(source, max_blobs, rounds)
+end
+
 -- The address of a script if it is loaded from another host, as browsers read
 -- it: control characters are dropped, a backslash is a slash
 local function remote_src(src)
@@ -4333,7 +4346,7 @@ local function read_svg(task, part, children, max_scan, max_blobs, rounds)
   end
 
   local source = svg_source(part, max_scan)
-  local unpacked = unpack_source(source, max_blobs, rounds)
+  local unpacked = unpack_part(task, 'svg' .. part:get_id(), source, max_blobs, rounds)
   scan_scripts(source, unpacked, add)
   local unlisted = (data.external_scripts or 0) > math.max(counted, #found)
 
@@ -4492,7 +4505,7 @@ local function build_attachment_context(task, sel_part)
               raw = raw:span(1, max_scan)
             end
             source = raw:str()
-            unpacked = unpack_source(source, max_blobs, rounds)
+            unpacked = unpack_part(task, 'html' .. part:get_id(), source, max_blobs, rounds)
           end
           local notes = html_notes(tp, source)
           add('  HTML: ' .. (#notes > 0 and table.concat(notes, ', ') or
