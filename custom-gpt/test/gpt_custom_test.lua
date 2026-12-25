@@ -14,6 +14,7 @@ not replace luacheck or `rspamadm configtest` on the server.
 
 local script = debug.getinfo(1, 'S').source:gsub('^@', ''):gsub('\\', '/')
 local PLUGIN = (script:match('^(.*)/[^/]*$') or '.') .. '/../plugins.d/gpt_custom.lua'
+local SHARED = PLUGIN:gsub('custom%-gpt/test/%.%./plugins%.d/[^/]*$', '') .. 'shared/lua/lua_script_search.lua'
 local ENV = (getfenv and getfenv(1)) or _ENV -- luacheck: ignore
 
 local E = {}
@@ -512,6 +513,7 @@ local function setup_modules()
   for name, mod in pairs(mods) do
     package.loaded[name] = mod
   end
+  package.loaded.lua_script_search = dofile(SHARED)
 end
 
 -- Loads a fresh copy of the plugin with `opts`; returns the GPT_CHECK callback

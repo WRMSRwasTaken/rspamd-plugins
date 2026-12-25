@@ -1,5 +1,5 @@
 --[[
-Tests of remote_script.lua with mocked Rspamd modules: no Rspamd needed.
+Tests of remote_script.lua and lua_script_search.lua with mocked Rspamd modules: no Rspamd needed.
 
 Runs with any Lua 5.1-5.5 or LuaJIT:
   luajit custom-remote-script/test/remote_script_test.lua
@@ -101,6 +101,8 @@ package.loaded.lua_util = {
     return res
   end,
 }
+
+package.loaded.lua_script_search = dofile(TESTS .. '../../shared/lua/lua_script_search.lua')
 
 -- Loads the plugin; returns the registered symbol (nil if there is none) and
 -- those for meta refresh and script redirects

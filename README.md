@@ -25,10 +25,18 @@ Symbols of custom-remote-script:
 
 The configuration file of each plugin describes its settings.
 
+`shared/lua/lua_script_search.lua` is the search in scripts that custom-gpt and
+custom-remote-script both need. They do not load without it.
+
 ## Install
 
 Copy the files of the plugins you want to the folders of the same name in
 `/etc/rspamd`.
+
+For custom-gpt and custom-remote-script:
+
+    mkdir -p /etc/rspamd/lua
+    cp shared/lua/lua_script_search.lua /etc/rspamd/lua/
 
 custom-gpt: set `url` in `gpt_custom.conf` to your own LLM server.
 
@@ -59,9 +67,6 @@ They run with plain Lua 5.3 or later and stand-ins for the Rspamd modules:
 
     lua custom-gpt/test/gpt_custom_test.lua
     lua custom-remote-script/test/remote_script_test.lua
-
-`follow_strings()`, `script_runner()` and what belongs to them are the same in
-custom-gpt and custom-remote-script: change them in both.
 
 ## License
 
