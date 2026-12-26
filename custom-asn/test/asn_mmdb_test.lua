@@ -14,9 +14,9 @@ package.loaded.lua_mmdb = dofile(test_dir .. '/../lua/lua_mmdb.lua')
 local writer = dofile(test_dir .. '/mmdb_writer.lua')
 local enc = writer.enc
 
-local errors, disabled
+local errors, disabled, last_info
 package.loaded.rspamd_logger = {
-  infox = function() end,
+  infox = function(_, fmt, ...) last_info = string.format(fmt, ...) end,
   errx = function(_, fmt) errors[#errors + 1] = fmt end,
 }
 package.loaded.lua_util = {
@@ -214,6 +214,11 @@ test('symbol', function()
   local results, variables = check(192, 0, 2, 200)
   equal(next(results), nil)
   equal(variables.asn, '64496')
+end)
+
+test('build time in the log', function()
+  load_plugin({ asn = 'asn.mmdb' })
+  equal(last_info, 'loaded asn database from asn.mmdb: type Test, built 2023-11-14 22:13:20 UTC')
 end)
 
 test('no path', function()

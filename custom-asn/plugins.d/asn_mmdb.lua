@@ -84,8 +84,10 @@ local function mmdb_add_db(kinds, path)
         for _, k in ipairs(kinds) do
           mmdb_dbs[k] = db
         end
-        rspamd_logger.infox(rspamd_config, 'loaded %s database from %s: type %s, build epoch %s',
-          kind, path, db.metadata.database_type, db.metadata.build_epoch)
+        local built = db.metadata.build_epoch
+        rspamd_logger.infox(rspamd_config, 'loaded %s database from %s: type %s, built %s',
+          kind, path, db.metadata.database_type,
+          built and os.date('!%Y-%m-%d %H:%M:%S UTC', built) or 'at an unknown time')
       else
         -- Keep the previous database, if any
         rspamd_logger.errx(rspamd_config, 'cannot load %s database from %s: %s',
