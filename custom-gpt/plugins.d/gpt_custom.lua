@@ -1491,14 +1491,15 @@ local function has_hidden_code(result)
   return false
 end
 
--- Whether a script opens a page of another host, or puts an address together
+-- Whether a script opens a page of another host or puts an address together, or
+-- a password is sent to another host
 local function sends_away(result)
   for _, s in ipairs(result.strings) do
     if s:lower():find('^https?:[/\\]') then
       return true
     end
   end
-  for _, addresses in ipairs({ result.redirects, result.opened, result.sent }) do
+  for _, addresses in ipairs({ result.redirects, result.opened, result.sent, result.logins }) do
     for _, address in ipairs(addresses) do
       if remote_src(address) then
         return true
@@ -1543,7 +1544,7 @@ local function add_source_urls(task, source, result, add_url)
   end
 end
 
-local NOTHING_FOUND = { scripts = {}, blobs = {}, strings = {}, redirects = {}, opened = {}, sent = {} }
+local NOTHING_FOUND = { scripts = {}, blobs = {}, strings = {}, redirects = {}, opened = {}, sent = {}, logins = {} }
 
 -- Returns the attachment block (nil if there is nothing to show) and the set
 -- of URLs it lists
@@ -1683,6 +1684,9 @@ local function build_attachment_context(task, sel_part)
         end
 
         -- First, so that they are listed as what they are
+        for _, address in ipairs(result.logins) do
+          add_url(remote_src(address), 'receives what is typed in')
+        end
         for _, address in ipairs(result.redirects) do
           add_url(remote_src(address), 'script redirect')
         end

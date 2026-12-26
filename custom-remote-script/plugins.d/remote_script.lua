@@ -1,6 +1,7 @@
 --[[
-Finds HTML and SVG attachments that load a script from another host, or that
-send the reader to another host with a meta refresh or a script.
+Finds HTML and SVG attachments that load a script from another host, that send
+the reader to another host with a meta refresh or a script, or that ask for a
+password and send it to another host.
 
 Such a file runs foreign code or opens a foreign page as soon as it is opened
 in a browser: a common way to deliver phishing pages as a fake invoice or
@@ -47,6 +48,9 @@ if confighelp then
     # link.click()) or sends a form to one (form.submit())
     script_redirect_symbol = "ATTACHMENT_SCRIPT_REDIRECT";
     script_redirect_score = 3.0;
+    # Symbol for a file that asks for a password and sends data to another host
+    login_symbol = "ATTACHMENT_LOGIN_FORM";
+    login_score = 5.0;
     # Hosts that are not reported (list or map)
     ignore_hosts = [];
     # Parts of the search, all on by default
@@ -75,6 +79,8 @@ local settings = {
   redirect_score = 5.0,
   script_redirect_symbol = 'ATTACHMENT_SCRIPT_REDIRECT',
   script_redirect_score = 3.0,
+  login_symbol = 'ATTACHMENT_LOGIN_FORM',
+  login_score = 5.0,
   max_hosts = 10, -- hosts listed as options, per symbol
   inject_urls = true, -- have the addresses checked like other links
   max_urls = 20, -- addresses added to the links, per message
@@ -88,6 +94,7 @@ local settings = {
     script_redirects = true, -- location = "...", window.open("...", "_self")
     clicked_links = true, -- link.click()
     submitted_forms = true, -- form.submit()
+    login_forms = true, -- a password field, and a form or fetch() to a host
     -- How addresses and code are hidden
     base64 = true, -- atob("..."), data:text/html;base64,...
     pieces = true, -- "https://" + "host", +=, concat(), join(), ${name}
@@ -2086,6 +2093,17 @@ local function script_runner(text, effort, global, output)
   }
 end
 
+local request_functions = { fetch = true, Request = true, sendBeacon = true, WebSocket = true, EventSource = true,
+  ajax = true, axios = true }
+local request_methods = { get = true, post = true, put = true, getJSON = true }
+
+-- Whether a function sends something to the address in its first argument
+local function sends_data(name)
+  local object, method = name:match('^(.-)%.?([%w_$]+)$')
+  return request_functions[method] or
+      request_methods[method] and (object == '$' or object == 'jQuery' or object == 'axios') or false
+end
+
 -- Follows how a script puts strings together: "https://" + "host", variables,
 -- +=, `${name}`, concat(), split(), [...].reverse().join(),
 -- String.fromCharCode(), atob(), unescape(), and what script_runner() works
@@ -2096,10 +2114,11 @@ end
 -- add_property(name, s, element) for each src, href or action given to an
 -- element (x.src = ..., setAttribute("src", ...)), with what element_key()
 -- returns for it, and add_redirect(s) for each address the page is sent to
--- (location = ..., location.replace(...), window.open(..., "_self")).
+-- (location = ..., location.replace(...), window.open(..., "_self")), and
+-- add_request(s) for each address data is sent to (fetch(...), xhr.open(...)).
 -- What settings.detect turns off is treated as not known.
 -- `effort` is for script_runner()
-local function follow_strings(text, effort, add_string, add_property, add_redirect)
+local function follow_strings(text, effort, add_string, add_property, add_redirect, add_request)
   local detect = settings.detect
   local expression -- see below
   local depth = 0 -- of calls in calls
@@ -2514,7 +2533,15 @@ local function follow_strings(text, effort, add_string, add_property, add_redire
   end
 
   local properties = { src = true, href = true, action = true }
-  local has_set_attribute = text:find('setAttribute', 1, true)
+  local has_set_attribute = text:find('setAttribute', 1, true) or text:find('.attr', 1, true)
+  local has_request, has_url_option = false, false
+  if detect.login_forms then
+    has_url_option = text:find('ajax', 1, true) or text:find('axios', 1, true)
+    has_request = has_url_option
+    for _, name in ipairs({ 'fetch', 'XMLHttpRequest', 'sendBeacon', 'WebSocket', '$.', 'jQuery.' }) do
+      has_request = has_request or text:find(name, 1, true)
+    end
+  end
   local has_redirect = text:find('location', 1, true) or text:find('open', 1, true)
   local function add_written()
     if #written > 0 then
@@ -2539,7 +2566,15 @@ local function follow_strings(text, effort, add_string, add_property, add_redire
     if after_loop then
       pos = after_loop
     elseif text:find('^%s*["\'`%[%w_$({-]', pos) then
-      local name, plus, property, element, is_redirect, opens
+      local name, plus, property, element, is_redirect, opens, is_request
+      -- $.ajax({ type: "POST", url: "https://..." })
+      local option = has_url_option and text:match('^%s*{?%s*["\']?url["\']?%s*:()', pos)
+      if option then
+        local pieces, known = expression(option)
+        if known then
+          add_request(join(pieces))
+        end
+      end
       if operator == '=' then
         name, plus = name_before(start)
         if name then
@@ -2552,15 +2587,19 @@ local function follow_strings(text, effort, add_string, add_property, add_redire
           local before = text:sub(math.max(1, start - 64), start - 1)
           element = element_key(before:match('^(.*)%.%s*%a+%s*%+?%s*$') or '')
         end
-      elseif operator == '(' and has_redirect then
+      elseif operator == '(' and (has_redirect or has_request) then
         local called = name_before(start) or ''
+        is_request = has_request and sends_data(called)
         local object = called:match('^(.*)%.replace$') or called:match('^(.*)%.assign$')
         is_redirect = object and is_location(object)
         opens = called == 'open' or called == 'window.open'
-      elseif operator == ',' and has_set_attribute then
+      elseif operator == ',' and (has_set_attribute or has_request) then
         local before = text:sub(math.max(1, start - 64), start - 1)
-        if before:find('setAttribute', 1, true) then
-          before, property = before:match('^(.*)%.%s*setAttribute%s*%(%s*["\'`](%a+)["\'`]%s*$')
+        -- xhr.open("POST", "https://...")
+        is_request = has_request and before:find('%.%s*open%s*%(%s*["\'`]%a+["\'`]%s*$')
+        local method = before:find('setAttribute', 1, true) and 'setAttribute' or before:find('.attr', 1, true) and 'attr'
+        if method then
+          before, property = before:match('^(.*)%.%s*' .. method .. '%s*%(%s*["\'`](%a+)["\'`]%s*$')
           element = before and element_key(before)
         end
       end
@@ -2608,6 +2647,8 @@ local function follow_strings(text, effort, add_string, add_property, add_redire
           add_property(property, value, element)
         elseif value and is_redirect then
           add_redirect(value)
+        elseif value and is_request then
+          add_request(value)
         end
       end
     end
@@ -2779,6 +2820,103 @@ local function acted_addresses(texts, links, forms)
   return detect.clicked_links and opened or {}, detect.submitted_forms and sent or {}
 end
 
+-- Whether a page asks for a password: a field for one, also if it only has the
+-- name of one, or looks like one, or is made by a script
+local function asks_password(texts)
+  local found = false
+  for _, text in ipairs(texts) do
+    each_tag(text, '%w*:?[Ii][Nn][Pp][Uu][Tt]', function(tag)
+      if found then
+        return
+      end
+      local attrs = unescape_tag(tag):lower()
+      local kind = attribute(attrs, '[%s/"\']type')
+      found = kind == 'password'
+      if kind ~= 'hidden' then
+        for _, name in ipairs({ 'name', 'id', 'placeholder', 'autocomplete' }) do
+          local value = attribute(attrs, '[%s/"\']' .. name) or ''
+          found = found or value == 'pwd' or value == 'pass' or value:find('passw', 1, true) ~= nil
+        end
+      end
+    end)
+    -- input.type = "password", setAttribute("type", "password"), { type: "password" }
+    if found or text:find('%-text%-security%s*:') or text:find('%.type%s*=%s*\\?["\'`]password') or
+        text:find('["\'`]type\\?["\'`]%s*[,:]%s*\\?["\'`]password') or
+        text:find('%f[%w_]type%s*:%s*\\?["\'`]password') then
+      return true
+    end
+  end
+  return false
+end
+
+-- Whether an address belongs to a bot that passes on what it is sent
+local function is_bot(address)
+  address = address:lower()
+  return address:find('^%s*https?:/+api%.telegram%.org/+bot') ~= nil or
+      address:find('^%s*https?:/+[%w.]*discord%.com/+api/[%w/]*webhooks/') ~= nil or
+      address:find('^%s*https?:/+[%w.]*discordapp%.com/+api/[%w/]*webhooks/') ~= nil
+end
+
+-- Returns the addresses that a page which asks for a password sends data to,
+-- remote or not. Of other pages only those of bots. Which form has the password
+-- does not matter.
+-- forms: see acted_addresses(), requests: addresses given to fetch() and others
+local function login_addresses(texts, forms, requests)
+  if not settings.detect.login_forms then
+    return {}
+  end
+  local found, base = {}, nil
+  local function add(address)
+    if not address then
+      return
+    end
+    -- wss:// is https:// for this purpose
+    address = address:gsub('&amp;', '&'):gsub('^%s*[Ww][Ss]([Ss]?:)', 'http%1')
+    -- <base href="https://..."> applies to addresses without a host. An empty
+    -- one is the page itself
+    if base and address:find('^%s*[%w._~%%?/-]') and not address:find('^%s*//') and not address:find('^%s*%a[%w+.-]*:') then
+      address = base .. address:gsub('^[%s/]+', '')
+    end
+    found[#found + 1] = address
+  end
+
+  for _, text in ipairs(texts) do
+    each_tag(text, '%w*:?[Bb][Aa][Ss][Ee]', function(tag)
+      local href = not base and attribute(unescape_tag(tag), '[%s/"\'][Hh][Rr][Ee][Ff]')
+      base = href and href:match('^%s*[Hh][Tt][Tt][Pp][Ss]?:/+[^/?#%s]+') or base
+    end)
+  end
+  base = base and base .. '/'
+
+  for _, address in ipairs(requests) do
+    add(address)
+  end
+  for _, form in ipairs(forms) do
+    add(form[2])
+  end
+  for _, text in ipairs(texts) do
+    each_tag(text, '%w*:?[Ff][Oo][Rr][Mm]', function(tag)
+      add(attribute(unescape_tag(tag), '[%s/"\'][Aa][Cc][Tt][Ii][Oo][Nn]'))
+    end)
+    for _, name in ipairs({ '[Ii][Nn][Pp][Uu][Tt]', '[Bb][Uu][Tt][Tt][Oo][Nn]' }) do
+      each_tag(text, '%w*:?' .. name, function(tag)
+        add(attribute(unescape_tag(tag), '[%s/"\'][Ff][Oo][Rr][Mm][Aa][Cc][Tt][Ii][Oo][Nn]'))
+      end)
+    end
+  end
+
+  if #found == 0 or asks_password(texts) then
+    return found
+  end
+  local bots = {}
+  for _, address in ipairs(found) do
+    if is_bot(address) then
+      bots[#bots + 1] = address
+    end
+  end
+  return bots
+end
+
 -- Takes an HTML or SVG source apart. `rounds`: see pbkdf2(). Returns lists of
 --   blobs: decoded base64 data. Scripts and pages in data: addresses first,
 --     then strings, e.g. the argument of atob(). What is decoded is searched
@@ -2789,6 +2927,7 @@ end
 --   redirects: addresses that scripts send the page to, remote or not
 --   opened: addresses of links that scripts click
 --   sent: addresses of forms that scripts submit
+--   logins: addresses that get the password, see login_addresses()
 local function unpack_source(source, max_blobs, rounds)
   local blobs, strings, srcs, redirects = {}, {}, {}, {}
   if not settings.detect.base64 then
@@ -2796,6 +2935,7 @@ local function unpack_source(source, max_blobs, rounds)
   end
   local queue = { source } -- texts to search
   local links, forms = {}, {} -- see acted_addresses()
+  local requests = {} -- see login_addresses()
   local code_left = #source -- bytes of code in strings that may be added to it
   local effort = { left = math.min(5e6, 20000 + 200 * #source), rounds = rounds } -- see script_runner()
   local function decode(data)
@@ -2856,7 +2996,8 @@ local function unpack_source(source, max_blobs, rounds)
       end
       -- Code in pieces: eval("location.href='https://" + "host.example/'")
       local is_code = s:find('location', 1, true) or s:find('createElement', 1, true) or
-          s:find('document.write', 1, true) or s:find('eval(', 1, true)
+          s:find('document.write', 1, true) or s:find('eval(', 1, true) or
+          s:find('fetch(', 1, true) or s:find('XMLHttpRequest', 1, true) or s:find('.ajax(', 1, true)
       if is_code or s:find('[/\\<]') then
         strings[#strings + 1] = s
         decode_addresses(s)
@@ -2880,9 +3021,12 @@ local function unpack_source(source, max_blobs, rounds)
         redirects[#redirects + 1] = s
       end
     end
-    follow_strings(code, effort, add_string, add_property, add_redirect)
+    local function add_request(s)
+      requests[#requests + 1] = s
+    end
+    follow_strings(code, effort, add_string, add_property, add_redirect, add_request)
     if unquoted ~= code then
-      follow_strings(unquoted, effort, add_string, add_property, add_redirect)
+      follow_strings(unquoted, effort, add_string, add_property, add_redirect, add_request)
     end
     if code:find('createElement', 1, true) and (creates_script or unquoted:find('["\'`]script["\'`]')) then
       for _, src in ipairs(new_srcs) do
@@ -2920,6 +3064,7 @@ local function unpack_source(source, max_blobs, rounds)
     redirects = redirects,
     opened = opened,
     sent = sent,
+    logins = login_addresses(texts, forms, requests),
   }
 end
 
@@ -2998,17 +3143,17 @@ end
 -- What is kept of an attachment for gpt_custom:
 --   scripts: addresses of all scripts, remote or not
 --   unlisted: there are more, whose address is not known
---   blobs, strings, redirects, opened, sent: see unpack_source()
+--   blobs, strings, redirects, opened, sent, logins: see unpack_source()
 local function new_record()
-  return { scripts = {}, unlisted = false, blobs = {}, strings = {}, redirects = {}, opened = {}, sent = {} }
+  return { scripts = {}, unlisted = false, blobs = {}, strings = {}, redirects = {}, opened = {}, sent = {}, logins = {} }
 end
 
 -- Searches the source of a file (rspamd_text), its base64 data and the strings
 -- its scripts put together, and fills its record. `limits` holds what is left
 -- of the limits of the message. Calls add(src) for scripts,
--- add_refresh(address, usual) for meta refresh tags and add_redirect(address)
--- for redirects by a script
-local function scan_source(record, content, limits, add, add_refresh, add_redirect)
+-- add_refresh(address, usual) for meta refresh tags, add_redirect(address) for
+-- redirects by a script and add_login(address) for what gets a password
+local function scan_source(record, content, limits, add, add_refresh, add_redirect, add_login)
   if not content or content:len() == 0 or limits.bytes <= 0 then
     return
   end
@@ -3016,7 +3161,7 @@ local function scan_source(record, content, limits, add, add_refresh, add_redire
   limits.bytes = limits.bytes - #source
   local found = unpack_source(source, limits.blobs, limits.rounds)
   limits.blobs = limits.blobs - #found.blobs
-  for _, name in ipairs({ 'blobs', 'strings', 'redirects', 'opened', 'sent' }) do
+  for _, name in ipairs({ 'blobs', 'strings', 'redirects', 'opened', 'sent', 'logins' }) do
     record[name] = found[name]
   end
 
@@ -3037,6 +3182,9 @@ local function scan_source(record, content, limits, add, add_refresh, add_redire
     for _, address in ipairs(addresses) do
       add_redirect(address)
     end
+  end
+  for _, address in ipairs(found.logins) do
+    add_login(address)
   end
 end
 
@@ -3063,7 +3211,7 @@ local function check_html(text_part, add, add_refresh)
 end
 
 -- Also sets record.unlisted
-local function check_svg(part, data, record, limits, add, add_refresh, add_redirect)
+local function check_svg(part, data, record, limits, add, add_refresh, add_redirect, add_login)
   local listed, addresses, seen = 0, 0, {}
   local function count_and_add(src)
     -- The SVG reader returns //host as https://host
@@ -3081,7 +3229,7 @@ local function check_svg(part, data, record, limits, add, add_refresh, add_redir
       count_and_add(resource.url)
     end
   end
-  scan_source(record, svg_source(part), limits, count_and_add, add_refresh, add_redirect)
+  scan_source(record, svg_source(part), limits, count_and_add, add_refresh, add_redirect, add_login)
 
   -- Counted by the reader but not found: in an SVG inside the SVG, or after
   -- many resources
@@ -3148,6 +3296,7 @@ local function remote_script_check(task)
     add_refresh = function() end
   end
   local redirects, add_redirect = host_list(inject)
+  local logins, add_login = host_list(inject)
   local unlisted = false
   local limits = {
     bytes = settings.max_scan_bytes,
@@ -3188,14 +3337,15 @@ local function remote_script_check(task)
       if text_part and text_part:is_html() then
         local record, add_script = record_of('html', part)
         check_html(text_part, add_script, add_refresh)
-        scan_source(record, text_part:get_content('raw_utf'), limits, add_script, add_html_refresh, add_redirect)
+        scan_source(record, text_part:get_content('raw_utf'), limits, add_script, add_html_refresh,
+          add_redirect, add_login)
       end
 
       local data = lua_content.get_specific(part, task)
       if type(data) == 'table' and data.tag == 'svg' then
         local record, add_script = record_of('svg', part)
         svg_parts[part:get_id()] = add_script
-        check_svg(part, data, record, limits, add_script, add_refresh, add_redirect)
+        check_svg(part, data, record, limits, add_script, add_refresh, add_redirect, add_login)
         unlisted = unlisted or record.unlisted
       end
     end
@@ -3233,6 +3383,7 @@ local function remote_script_check(task)
   end
   insert_hosts(task, settings.redirect_symbol, unscored)
   insert_hosts(task, settings.script_redirect_symbol, redirects)
+  insert_hosts(task, settings.login_symbol, logins)
 end
 
 local opts = rspamd_config:get_all_opt(N)
@@ -3289,4 +3440,8 @@ end
 if settings.add_symbols and (detect.script_redirects or detect.clicked_links or detect.submitted_forms) then
   register_result(settings.script_redirect_symbol, tonumber(settings.script_redirect_score) or 3.0,
     'HTML or SVG attachment has a script that opens or sends a form to another host')
+end
+if settings.add_symbols and detect.login_forms then
+  register_result(settings.login_symbol, tonumber(settings.login_score) or 5.0,
+    'HTML or SVG attachment asks for a password and sends it to another host')
 end

@@ -1,7 +1,7 @@
 # custom-remote-script
 
-Finds attached HTML and SVG files that load a script from another host, or that
-send the reader to one. Phishing pages are often sent this way, as a fake invoice
+Finds attached HTML and SVG files that load a script from another host, that send
+the reader to one, or that ask for a password and send it to one. Phishing pages are often sent this way, as a fake invoice
 or document. The plugin asks no server and runs for each message.
 
 Addresses are also found if the file hides them:
@@ -31,6 +31,7 @@ Then:
 | `ATTACHMENT_REMOTE_SCRIPT` | 5 | The file loads a script from another host |
 | `ATTACHMENT_META_REFRESH` | 5 | A hidden or oddly written meta refresh leads to another host |
 | `ATTACHMENT_SCRIPT_REDIRECT` | 3 | A script opens a page of another host, clicks a link to it or sends a form to it |
+| `ATTACHMENT_LOGIN_FORM` | 5 | The file asks for a password and sends data to another host, or sends data to a Telegram or Discord bot |
 | `REMOTE_SCRIPT_CHECK` | none | The search itself |
 
 The symbols list the hosts, e.g. `ATTACHMENT_REMOTE_SCRIPT [host.example]`.
@@ -40,6 +41,8 @@ The symbols list the hosts, e.g. `ATTACHMENT_REMOTE_SCRIPT [host.example]`.
 - `{name}` in a host is a part that only the script knows.
 - The usual meta refresh in an HTML file is left out, because Rspamd has the
   symbol `HTML_META_REFRESH_URL` for it.
+- Some services for encrypted mail send HTML files that ask for a password as
+  well. If you get such mail, put their hosts into `ignore_hosts`.
 
 ## Options
 
@@ -62,6 +65,8 @@ values in the `remote_script.conf` of this repository are the defaults.
 | `redirect_score` | `5.0` | Its score |
 | `script_redirect_symbol` | `ATTACHMENT_SCRIPT_REDIRECT` | Name of the symbol for scripts that open a page |
 | `script_redirect_score` | `3.0` | Its score |
+| `login_symbol` | `ATTACHMENT_LOGIN_FORM` | Name of the symbol for login pages |
+| `login_score` | `5.0` | Its score |
 
 Do not put hosts into `ignore_hosts` where anybody can publish files, such as
 `cdn.jsdelivr.net` or `unpkg.com`: phishing pages use them too.
@@ -86,8 +91,9 @@ What to look for:
 | `script_redirects` | `true` | `location = "https://..."`, `window.open("https://...", "_self")` |
 | `clicked_links` | `true` | Links that a script clicks: `link.click()` |
 | `submitted_forms` | `true` | Forms that a script submits: `form.submit()` |
+| `login_forms` | `true` | A password field, and a form, `fetch()`, `XMLHttpRequest`, `$.ajax()` or similar that sends data to another host |
 
-The last three share the symbol `ATTACHMENT_SCRIPT_REDIRECT`.
+`script_redirects`, `clicked_links` and `submitted_forms` share the symbol `ATTACHMENT_SCRIPT_REDIRECT`.
 
 Ways to hide an address:
 

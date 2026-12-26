@@ -6,7 +6,7 @@ installation, symbols and options.
 | Plugin | What it does |
 |---|---|
 | [custom-gpt](custom-gpt/README.md) | Asks a language model on your own server (llama.cpp or anything else with an OpenAI-compatible API) about each message. Needs custom-remote-script |
-| [custom-remote-script](custom-remote-script/README.md) | Finds HTML and SVG attachments that load a script from another host or send the reader to one, also if the address is hidden |
+| [custom-remote-script](custom-remote-script/README.md) | Finds HTML and SVG attachments that load a script from another host, send the reader to one or send a password to one, also if the address is hidden |
 | [custom-asn](custom-asn/README.md) | Looks up the network and country of the sender in local files of MaxMind or IPinfo instead of DNS |
 
 custom-asn and custom-gpt have been in use on a mail server since about August
