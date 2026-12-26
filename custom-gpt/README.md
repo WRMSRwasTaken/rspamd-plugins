@@ -214,8 +214,9 @@ has written before. Needs Redis.
 | `flagged_phrases` | `reset your password`, `click here to verify` | | Phrases that are noted |
 | `last_labels_count` | `10` | | Recent verdicts that are kept |
 | `key_prefix`, `key_suffix` | `user`, `mail_context` | | Parts of the Redis keys |
-| `enable_map` | none | | Only if `selector` is in `map`: `{ selector = "..."; map = "..."; type = "set"; }` |
-| `enable_expression`, `disable_expression` | none | | Only if, or not if, an expression of symbols matches |
+| `enable_map` | none | | With `enabled = false`: still send it if the value of `selector` is in `map`. `{ selector = "..."; map = "..."; type = "set"; }` |
+| `enable_expression` | none | | With `enabled = false`: still send it if this expression of symbols matches |
+| `disable_expression` | none | | Do not send it if this expression matches |
 
 ### `search_context`
 
