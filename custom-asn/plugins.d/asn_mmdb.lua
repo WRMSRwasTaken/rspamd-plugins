@@ -31,10 +31,12 @@ if confighelp then
     "Gets ASN and country of the sender's IP from local MaxMind DB files",
     [[
   asn_mmdb {
-    # Paths to the databases, at least one is required
+    # Paths to the databases, at least one is required. Files of MaxMind and
+    # IPinfo Lite are supported; set both to the same path for IPinfo Lite
     asn = "/usr/share/GeoIP/GeoLite2-ASN.mmdb";
     country = "/usr/share/GeoIP/GeoLite2-Country.mmdb";
-    # "registered_country" (where an address block is allocated) or "country" (geolocation)
+    # "registered_country" (where an address block is allocated) or "country"
+    # (geolocation); IPinfo Lite has the geolocation only
     country_field = "registered_country";
     # Symbol to insert with the lookup results (false to disable)
     symbol = "ASN";
@@ -60,12 +62,18 @@ local symbol_fail = 'ASN_FAIL'
 
 -- Databases are (re)loaded by the maps subsystem
 local mmdb_dbs = {}
+-- Fields to look for, the first one found is used
 local mmdb_paths = {
-  asn = { { 'autonomous_system_number' } },
+  asn = {
+    { 'autonomous_system_number' }, -- MaxMind: 174
+    { 'asn' }, -- IPinfo: "AS174"
+  },
   country = {}, -- Filled on configuration
 }
 
-local function mmdb_add_db(kind, path)
+-- `kinds` lists what the database is used for: "asn", "country" or both
+local function mmdb_add_db(kinds, path)
+  local kind = table.concat(kinds, ' and ')
   local map = rspamd_config:add_map({
     type = 'callback',
     url = path,
@@ -73,7 +81,9 @@ local function mmdb_add_db(kind, path)
     callback = function(data)
       local db, err = lua_mmdb.load(data)
       if db then
-        mmdb_dbs[kind] = db
+        for _, k in ipairs(kinds) do
+          mmdb_dbs[k] = db
+        end
         rspamd_logger.infox(rspamd_config, 'loaded %s database from %s: type %s, build epoch %s',
           kind, path, db.metadata.database_type, db.metadata.build_epoch)
       else
@@ -133,7 +143,10 @@ local function asn_check(task)
   local asn, asn_prefix = mmdb_query(task, 'asn', ip)
   local country, country_prefix = mmdb_query(task, 'country', ip)
 
-  if type(country) ~= 'string' then
+  -- Mempool variables are expected to be strings, as with the stock plugin:
+  -- the number without "AS", and nothing instead of an empty value
+  asn = asn and tostring(asn):match('%d+')
+  if type(country) ~= 'string' or country == '' then
     country = nil
   end
   if not asn and not country then
@@ -154,8 +167,6 @@ local function asn_check(task)
   local descr_t = {}
   local mempool = task:get_mempool()
   if asn then
-    -- Mempool variables are expected to be strings, as with the stock plugin
-    asn = tostring(asn)
     mempool:set_variable("asn", asn)
     table.insert(descr_t, "asn:" .. asn)
   end
@@ -214,6 +225,7 @@ local function configure()
   mmdb_paths.country = {
     { country_field, 'iso_code' },
     { country_fallback, 'iso_code' },
+    { 'country_code' }, -- IPinfo; its `country` is the name of the country
   }
 
   local auth_and_local_conf = lua_util.config_check_local_or_authed(rspamd_config, N,
@@ -224,8 +236,12 @@ local function configure()
     symbol_fail = settings.symbol .. '_FAIL'
   end
 
+  -- A database with both is loaded only once
+  if settings.asn == settings.country then
+    return mmdb_add_db({ 'asn', 'country' }, settings.asn)
+  end
   for _, kind in ipairs({ 'asn', 'country' }) do
-    if settings[kind] and not mmdb_add_db(kind, settings[kind]) then
+    if settings[kind] and not mmdb_add_db({ kind }, settings[kind]) then
       return false
     end
   end
