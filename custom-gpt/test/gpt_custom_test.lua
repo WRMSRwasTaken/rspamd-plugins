@@ -1162,8 +1162,8 @@ tests['settings of remote_script apply to what is shown'] = function()
   local spec = { html = '<script src="https://plain.example/x.js"></script><script>location="https://"+"pieces.example/"</script>' }
   local r, msg = listed_scripts(spec, nil, { add_symbols = false, inject_urls = false })
   check(#r == 1 and contains(msg, 'Link (script redirect): https://pieces.example/'), 'found without symbols')
-  _, msg = listed_scripts(spec, nil, { detect = { pieces = false } })
-  check(contains(msg, 'Loads remote script: https://plain.example/x.js') and not contains(msg, 'pieces.example'), 'pieces off')
+  r, msg = listed_scripts(spec, nil, { detect = { pieces = false } })
+  check(r[1] == 'https://plain.example/x.js' and not contains(msg, 'pieces.example'), 'pieces off')
   r, msg = listed_scripts(spec, nil, { detect = { remote_scripts = false } })
   check(#r == 0 and contains(msg, 'https://pieces.example/'), 'remote scripts off')
 end

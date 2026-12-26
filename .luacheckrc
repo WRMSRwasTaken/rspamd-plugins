@@ -6,6 +6,7 @@ max_line_length = 140
 globals = {
   'confighelp',
   'rspamd_config',
+  'rspamd_paths',
   'loadstring',
 }
 

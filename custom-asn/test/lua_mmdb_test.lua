@@ -15,7 +15,7 @@ package.loaded.lua_mmdb = dofile((script:match('^(.*)/[^/]*$') or '.') .. '/../l
 local function userdata(methods)
   local object = assert(io.open(script, 'r'))
   object:close()
-  return debug.setmetatable(object, { __index = methods, __len = methods.len })
+  return debug.setmetatable(object, { __index = methods, __len = methods.len, __tostring = methods.str })
 end
 
 package.loaded.rspamd_text = { fromstring = function(s)

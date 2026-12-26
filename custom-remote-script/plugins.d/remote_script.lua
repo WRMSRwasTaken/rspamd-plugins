@@ -1041,14 +1041,14 @@ local function script_runner(text, effort, global, output)
       integer(options.iterations or 1), size, effort.rounds) or fail() }
   end
 
-  -- crypto.subtle.deriveKey() and deriveBits()
-  local function derive(args, bits)
+  -- crypto.subtle.deriveKey() and deriveBits(), `size` is in bits
+  local function derive(args, size)
     local options = fields_of(args[1])
-    if options.name ~= 'PBKDF2' or bits > 512 then
+    if options.name ~= 'PBKDF2' or size > 512 then
       fail()
     end
     return { bytes = pbkdf2(hash_name(options.hash), raw(args[2]), raw(options.salt), integer(options.iterations),
-      integer(bits / 8), effort.rounds) or fail() }
+      integer(size / 8), effort.rounds) or fail() }
   end
 
   -- Things of the browser are { host = name }. What a script does with them is
