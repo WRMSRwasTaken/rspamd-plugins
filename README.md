@@ -9,8 +9,10 @@ installation, symbols and options.
 | [custom-remote-script](custom-remote-script/README.md) | Finds HTML and SVG attachments that load a script from another host or send the reader to one, also if the address is hidden |
 | [custom-asn](custom-asn/README.md) | Looks up the network and country of the sender in local MaxMind DB files instead of DNS |
 
-The plugins are young: the tests below pass, but they have seen little use on
-real mail servers so far. Watch the log and the symbols after installing them.
+custom-asn and custom-gpt have been in use on a mail server since about August
+2026. custom-remote-script is new, and so is a good part of custom-gpt, such as
+the attachments it shows to the model: the tests below pass, but watch the log
+and the symbols after installing them.
 
 They need a current version of Rspamd. The files go to the folders of the same
 name in `/etc/rspamd`, which package upgrades do not touch.
