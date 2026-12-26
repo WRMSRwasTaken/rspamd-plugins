@@ -27,13 +27,23 @@ Symbols of custom-remote-script:
 
 The configuration file of each plugin describes its settings.
 
+The plugins are young: the tests below pass, but they have seen little use on
+real mail servers so far. Watch the log and the symbols after installing them.
+
+## Requirements
+
+- A current version of Rspamd
+- custom-gpt: an LLM server. Mail contents are sent to it, so run your own
+- custom-asn: the GeoLite2 files from MaxMind (free account)
+
 ## Install
 
 Copy the files of the plugins you want to the folders of the same name in
 `/etc/rspamd`.
 
 custom-gpt: set `url` in `gpt_custom.conf` to your own LLM server, and install
-custom-remote-script too.
+custom-remote-script too. Check the scores in `extra_symbols` as well: 30 points
+for phishing, scam and unwanted mail are enough to reject a message.
 
     cp custom-gpt/plugins.d/gpt_custom.lua /etc/rspamd/plugins.d/
     cp custom-gpt/modules.local.d/gpt_custom.conf /etc/rspamd/modules.local.d/
@@ -58,10 +68,13 @@ Then:
 
 ## Tests
 
-They run with plain Lua 5.3 or later and stand-ins for the Rspamd modules:
+They run with LuaJIT or Lua 5.3 and later, and stand-ins for the Rspamd modules:
 
     lua custom-gpt/test/gpt_custom_test.lua
     lua custom-remote-script/test/remote_script_test.lua
+    lua custom-asn/test/lua_mmdb_test.lua
+
+GitHub runs them for each change, with LuaJIT and Lua 5.4, and luacheck.
 
 ## License
 

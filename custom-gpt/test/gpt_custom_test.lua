@@ -415,7 +415,7 @@ local function setup_modules()
   }
 
   -- LuaJIT has this module, the Lua that runs the tests may not
-  mods.bit = load([[
+  mods.bit = rawget(_G, 'jit') and require 'bit' or load([[
     local function int(v) return math.tointeger(v) & 0xffffffff end
     local function signed(v) v = v & 0xffffffff return v >= 0x80000000 and v - 0x100000000 or v end
     return {

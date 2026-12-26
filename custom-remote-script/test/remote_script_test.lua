@@ -52,7 +52,7 @@ end
 
 local errors
 -- LuaJIT has this module, the Lua that runs the tests may not
-package.loaded.bit = load([[
+package.loaded.bit = rawget(_G, 'jit') and require 'bit' or load([[
   local function int(v) return math.tointeger(v) & 0xffffffff end
   local function signed(v) v = v & 0xffffffff return v >= 0x80000000 and v - 0x100000000 or v end
   return {
@@ -68,7 +68,7 @@ package.loaded.bit = load([[
     arshift = function(a, b) return signed(signed(int(a)) >> (int(b) & 31) | (int(a) >> 31) * (0xffffffff << (32 - (int(b) & 31)))) end,
   }
 ]])()
-package.loaded.rspamd_cryptobox_hash = dofile(TESTS .. 'hashes.lua')
+package.loaded.rspamd_cryptobox_hash = dofile(TESTS .. (rawget(_G, 'jit') and 'hashes_luajit.lua' or 'hashes.lua'))
 package.loaded.rspamd_util = {
   decode_base64 = function(s) return text(b64decode(s)) end,
   -- "Compressed" data is the header and the text backwards
