@@ -1,5 +1,6 @@
 --[[
-Tests of gpt_custom.lua with mocked Rspamd modules: no Rspamd needed.
+Tests of gpt_custom.lua with mocked Rspamd modules: no Rspamd needed. The
+plugin remote_script runs before it, as in Rspamd.
 
 Runs with any Lua 5.1-5.4 or LuaJIT, from any directory:
   luajit custom-gpt/test/gpt_custom_test.lua
@@ -14,7 +15,7 @@ not replace luacheck or `rspamadm configtest` on the server.
 
 local script = debug.getinfo(1, 'S').source:gsub('^@', ''):gsub('\\', '/')
 local PLUGIN = (script:match('^(.*)/[^/]*$') or '.') .. '/../plugins.d/gpt_custom.lua'
-local SHARED = PLUGIN:gsub('custom%-gpt/test/%.%./plugins%.d/[^/]*$', '') .. 'shared/lua/lua_script_search.lua'
+local REMOTE_SCRIPT = PLUGIN:gsub('custom%-gpt/test/%.%./plugins%.d/[^/]*$', '') .. 'custom-remote-script/plugins.d/remote_script.lua'
 local ENV = (getfenv and getfenv(1)) or _ENV -- luacheck: ignore
 
 local E = {}
@@ -285,6 +286,9 @@ local function make_mail(spec)
   function html_obj:has_tag(t) return self.tags[t] or false end
   -- spec.parsed_scripts: `src` of the script tags the parser has found
   function html_obj:foreach_tag(name, cb)
+    if name == 'meta' then
+      return
+    end
     assert(name == 'script', 'unexpected tag ' .. tostring(name))
     for _, src in ipairs(spec.parsed_scripts or E) do
       cb({ get_attribute = function(_, attr) return attr == 'src' and src or nil end }, 0, true)
@@ -324,7 +328,10 @@ local function make_mail(spec)
       local page = part({ id = 0, mtype = 'text', msubtype = 'html', injected = true, parent = m.svg_mp })
       m.virtual_parts[#m.virtual_parts + 1] = page
       m.virtual_text_parts[#m.virtual_text_parts + 1] = textpart({ mp = page, content = 'Embedded page',
-        html = { foreach_tag = function(_, _, cb)
+        html = { foreach_tag = function(_, name, cb)
+          if name == 'meta' then
+            return
+          end
           for _, src in ipairs(spec.svg_page) do cb({ get_attribute = function() return src end }) end
         end } })
     end
@@ -337,10 +344,6 @@ local function make_mail(spec)
     url('https://pdf-text.example/pay'),
     url('https://pdf-annot.example/view', { content = true }),
   }
-  -- spec.injected: addresses that remote_script adds
-  for _, address in ipairs(spec.injected or E) do
-    m.urls[#m.urls + 1] = url(address, { content = true })
-  end
 
   m.symbols = spec.symbols or {
     { name = 'R_SPF_ALLOW', score = -0.2 },
@@ -437,6 +440,10 @@ local function setup_modules()
   }
 
   mods.rspamd_url = {
+    create = function(_, s, flags)
+      check(#flags == 1 and flags[1] == 'content', 'flags of an added address')
+      return url(s, { content = true })
+    end,
     all = function(_, s)
       local r = {}
       for u in s:gmatch('https?://[^%s"\'<>()]+') do r[#r + 1] = url(u) end
@@ -513,18 +520,46 @@ local function setup_modules()
   for name, mod in pairs(mods) do
     package.loaded[name] = mod
   end
-  package.loaded.lua_script_search = dofile(SHARED)
 end
 
--- Loads a fresh copy of the plugin with `opts`; returns the GPT_CHECK callback
-local function load_plugin(opts, redis)
+local function run_file(path, name)
+  local f = io.open(path, 'r')
+  assert(f, 'cannot open ' .. path)
+  local src = f:read('*a')
+  f:close()
+  local chunk
+  if setfenv then
+    chunk = assert(loadstring(src, name))
+    setfenv(chunk, ENV)
+  else
+    chunk = assert(load(src, name, 't', ENV))
+  end
+  chunk()
+end
+
+-- Loads a fresh copy of the plugin with `opts`; returns the GPT_CHECK callback.
+-- `search_opts`: settings of remote_script, false if it is not loaded
+local function load_plugin(opts, redis, search_opts)
   S = { requests = {}, cache_keys = {}, log = {}, clock = 1000, redis = redis }
   setup_modules()
+
+  if search_opts ~= false then
+    ENV.rspamd_config = {
+      get_all_opt = function() return search_opts or {} end,
+      register_symbol = function(_, s)
+        S.search = S.search or s.callback
+        return 1
+      end,
+    }
+    run_file(REMOTE_SCRIPT, '@remote_script.lua')
+    assert(S.search, 'REMOTE_SCRIPT_CHECK was not registered')
+  end
 
   local callback
   ENV.rspamd_config = {
     get_all_opt = function(_, n)
       if n == 'gpt_custom' then return opts end
+      if n == 'remote_script' then return S.search and {} or nil end
     end,
     register_symbol = function(_, s)
       if s.callback then
@@ -541,18 +576,7 @@ local function load_plugin(opts, redis)
     end,
   }
 
-  local f = io.open(PLUGIN, 'r')
-  assert(f, 'cannot open ' .. PLUGIN)
-  local src = f:read('*a')
-  f:close()
-  local chunk
-  if setfenv then
-    chunk = assert(loadstring(src, '@gpt_custom.lua'))
-    setfenv(chunk, ENV)
-  else
-    chunk = assert(load(src, '@gpt_custom.lua', 't', ENV))
-  end
-  chunk()
+  run_file(PLUGIN, '@gpt_custom.lua')
   assert(callback, 'GPT_CHECK was not registered')
   return callback
 end
@@ -595,12 +619,15 @@ local function make_task(spec)
   function task:get_uid() return 'uid' end
   function task:get_ev_base() return {} end
   function task:insert_result(sym, w) self.results[sym] = w end
-  -- spec.searched: what remote_script has kept
-  function task:cache_get(key)
-    return key == 'remote_script_searched' and spec and spec.searched or nil
-  end
+  local cache = {}
+  function task:cache_get(key) return cache[key] end
+  function task:cache_set(key, value) cache[key] = value end
+  function task:inject_url(u) table.insert(self.mail.urls, u) end
   function task:set_pre_result(r) self.pre_result = r end
   function task:add_timer(t, cb) self.timers[#self.timers + 1] = { at = S.clock + t, cb = cb } end
+  if S.search then
+    S.search(task)
+  end
   return task
 end
 
@@ -654,8 +681,8 @@ tests['attachment block lists text, form/script notes and hidden links'] = funct
 end
 
 -- The remote scripts listed for an HTML attachment
-local function listed_scripts(spec, extra)
-  local cb = load_plugin(opts_with(extra))
+local function listed_scripts(spec, extra, search_opts)
+  local cb = load_plugin(opts_with(extra), nil, search_opts)
   cb(make_task(spec))
   local msg = user_message(S.requests[1])
   local r = {}
@@ -674,12 +701,12 @@ tests['remote script is listed once, not among the links'] = function()
 end
 
 tests['parser finds scripts the text search cannot'] = function()
-  -- An entity in the source, and a tag after max_scan_bytes
+  -- An entity in the source, and a tag after the limit of the search
   local r = listed_scripts({
     html = '<script src="&#104;ttps://entity.example/a.js"></script>' .. string.rep(' ', 200) ..
         '<script src="https://late.example/b.js"></script>',
     parsed_scripts = { 'https://entity.example/a.js', 'https://late.example/b.js' },
-  }, { attachment_context = { max_scan_bytes = 100 } })
+  }, { attachment_context = { max_scan_bytes = 100 } }, { max_scan_bytes = 100 })
   check(table.concat(r, ' ') == 'https://entity.example/a.js https://late.example/b.js',
     'both found: ' .. table.concat(r, ' '))
 end
@@ -730,6 +757,12 @@ tests['scripts of pages and documents embedded in an SVG are reported'] = functi
     svg = { tag = 'svg', external_scripts = 2, resources = { { kind = 'script', url = 'https://svg.example/a.js' } } } })
   check(table.concat(r, ' ') == 'https://svg.example/a.js https://page.example/b.js ' ..
     'address not known (in an embedded document)', 'found: ' .. table.concat(r, ' '))
+end
+
+tests['SVG with nothing but a script in an embedded document is shown'] = function()
+  local r, msg = listed_scripts({ html = '<p>x</p>', svg = { tag = 'svg', external_scripts = 1 } })
+  check(contains(msg, 'Attachment: Rechnung.svg (image/svg+xml'), 'svg listed')
+  check(table.concat(r, ' ') == 'address not known (in an embedded document)', 'found: ' .. table.concat(r, ' '))
 end
 
 tests['harmless or unreadable SVG is not shown'] = function()
@@ -799,7 +832,7 @@ tests['code encoded more than once is decoded'] = function()
   again = "eval(decode('" .. enc(code) .. "'))"
   for limit, found in pairs({ 0, 1 }) do
     local r = listed_scripts({ html = '<script>eval(decode("' .. enc(again) .. '"))</script>' },
-      { attachment_context = { max_base64_blobs = limit } })
+      nil, { max_base64_blobs = limit })
     check(#r == found, 'limit of ' .. limit .. ': ' .. table.concat(r, ' '))
   end
 end
@@ -910,12 +943,10 @@ end
 tests['addresses added by remote_script are not shown again'] = function()
   local _, msg = listed_scripts({
     html = '<script src="//a.example/1.js"></script><script>location.href="https://b.example/?id="+id;</script>',
-    injected = { 'https://a.example/1.js', 'https://b.example/?id=', 'https://other.example/' },
   })
   local _, a = msg:gsub('a%.example/1%.js', '')
   check(a == 1, 'script shown once, not ' .. a)
   check(not msg:find('Link: https://b.example', 1, true), 'redirect not shown again')
-  check(contains(msg, 'Link: https://other.example/'), 'others are shown')
 end
 
 tests['addresses in character codes and arrays are found'] = function()
@@ -974,15 +1005,18 @@ tests['data in a drawing is not taken for hidden code'] = function()
 end
 
 tests['broken HTML does not slow the script search down'] = function()
-  local started = os.clock()
+  local slowest, slowest_junk = 0, ''
   for _, junk in ipairs({ '<script ', '<!--', '<!---->', '<script src="', '<script src=\' "', ' src=', 'data:', ';base64,',
     'data:text/html;base64,', "createElement 'script' .src='", 'createElement "script" .src=\'\' .src= ', '&quot;', '"A',
     'a+="b";', 'a=a+a+"b";', '="a"+', '=["a",', '("a".concat(', '=a(', '=`${a}`+', "='\\" }) do
     local source = string.rep(junk, 60000)
+    local started = os.clock()
     listed_scripts({ html = source, svg = { tag = 'svg' }, svg_source = source, parsed_scripts = { string.rep(' ', 300000) .. 'x' } })
+    if os.clock() - started > slowest then
+      slowest, slowest_junk = os.clock() - started, junk
+    end
   end
-  local took = os.clock() - started
-  check(took < 20, string.format('took %d ms', math.floor(took * 1000)))
+  check(slowest < 5, string.format('%s took %d ms', slowest_junk, math.floor(slowest * 1000)))
 end
 
 tests['findings list facts, skip auth, statistics and small scores'] = function()
@@ -1105,35 +1139,33 @@ tests['busy mail waits for a free slot, then gives up'] = function()
   check(#c.timers == 0, 'no timer left')
 end
 
-tests['the search of remote_script is used if it covers enough'] = function()
-  local source = '<script>eval(atob("' .. SMUGGLED .. '"))</script>'
-  local function search(blobs, bytes, max_blobs)
-    local found = { blobs = {}, strings = {}, srcs = { 'https://kept.example/x.js' }, redirects = {}, opened = {}, sent = {} }
-    for i = 1, blobs do found.blobs[i] = '<p>x</p>' end
-    return { found = found, bytes = bytes, max_blobs = max_blobs }
-  end
-  -- Own search: the link in the base64 data. Kept search: another script
-  local function used(spec)
-    local r, msg = listed_scripts(spec)
-    local own = contains(msg, 'https://smuggled.example/collect.php')
-    check((r[1] == 'https://kept.example/x.js') ~= own, 'one of both searches is shown')
-    return not own
-  end
-  for what, case in pairs({
-    ['same limits'] = { true, search(0, #source, 5) },
-    ['higher limits'] = { true, search(8, #source + 1, 10) },
-    ['as many blobs as allowed'] = { true, search(5, #source, 5) },
-    ['fewer blobs allowed, but enough'] = { true, search(1, #source, 2) },
-    ['less text'] = { false, search(0, #source - 1, 5) },
-    ['blobs used up'] = { false, search(2, #source, 2) },
-    ['no blobs allowed'] = { false, search(0, #source, 0) },
-  }) do
-    check(used({ html = source, searched = { html2 = case[2] } }) == case[1], 'HTML: ' .. what)
-    check(used({ html = '<p>x</p>', svg = { tag = 'svg' }, svg_source = source, searched = { svg5 = case[2] } }) == case[1],
-      'SVG: ' .. what)
-  end
-  check(not used({ html = source, searched = { html3 = search(0, #source, 5), svg2 = search(0, #source, 5) } }),
-    'search of another file')
+tests['without remote_script only what is not hidden is shown'] = function()
+  local code = '<script src="https://plain.example/x.js"></script><script>eval(atob("' .. SMUGGLED .. '"));' ..
+    'location="https://"+"pieces.example/"</script>'
+  local spec = { html = code, svg = { tag = 'svg' }, svg_source = code }
+  local r, msg = listed_scripts(spec, nil, false)
+  check(#r == 0, 'no remote scripts')
+  check(contains(msg, 'Attachment: Rechnung_4711.html') and contains(msg, '1 form(s)'), 'HTML file shown')
+  check(contains(msg, 'Link (in the HTML source): https://plain.example/x.js'), 'link in the source')
+  check(not contains(msg, 'smuggled.example') and not contains(msg, 'pieces.example'), 'hidden addresses not found')
+  check(not contains(msg, 'Rechnung.svg (image/svg'), 'SVG without text not shown')
+  check(contains(table.concat(S.log, '\n'), 'WARN remote_script is not enabled: gpt_custom does not'), 'warning at the start')
+
+  r, msg = listed_scripts(spec)
+  check(#r == 2, 'both scripts with it')
+  check(contains(msg, 'https://smuggled.example/collect.php') and contains(msg, 'https://pieces.example/'), 'hidden addresses')
+  check(contains(msg, 'Attachment: Rechnung.svg (image/svg'), 'SVG shown')
+  check(not contains(table.concat(S.log, '\n'), 'remote_script'), 'no warning')
+end
+
+tests['settings of remote_script apply to what is shown'] = function()
+  local spec = { html = '<script src="https://plain.example/x.js"></script><script>location="https://"+"pieces.example/"</script>' }
+  local r, msg = listed_scripts(spec, nil, { add_symbols = false, inject_urls = false })
+  check(#r == 1 and contains(msg, 'Link (script redirect): https://pieces.example/'), 'found without symbols')
+  _, msg = listed_scripts(spec, nil, { detect = { pieces = false } })
+  check(contains(msg, 'Loads remote script: https://plain.example/x.js') and not contains(msg, 'pieces.example'), 'pieces off')
+  r, msg = listed_scripts(spec, nil, { detect = { remote_scripts = false } })
+  check(#r == 0 and contains(msg, 'https://pieces.example/'), 'remote scripts off')
 end
 
 tests['busy_wait = 0 is busy at once'] = function()

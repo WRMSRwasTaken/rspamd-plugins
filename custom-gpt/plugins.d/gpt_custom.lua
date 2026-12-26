@@ -34,7 +34,9 @@ Differences from the stock plugin:
   * messages without a text body are still classified using that metadata
   * only OpenAI-compatible endpoints are supported, without HTTP upstreams
 
-Requires lua_script_search.lua in the Lua path: /etc/rspamd/lua/lua_script_search.lua
+Requires the plugin remote_script (custom-remote-script): it searches attached
+HTML and SVG files for remote scripts and hidden addresses. Without it, these
+are missing in what the model sees.
 
 Tests: custom-gpt/test/gpt_custom_test.lua (mocked Rspamd, any Lua or LuaJIT)
 ]] --
@@ -83,7 +85,6 @@ local rspamd_logger = require "rspamd_logger"
 local rspamd_util = require "rspamd_util"
 local rspamd_url = require "rspamd_url"
 local rspamd_text = require "rspamd_text"
-local lua_content = require "lua_content"
 local lua_mime = require "lua_mime"
 local llm_common = require "llm_common"
 local lua_redis = require "lua_redis"
@@ -94,13 +95,6 @@ local llm_search_context = require "llm_search_context"
 local lua_maps_expressions = require "lua_maps_expressions"
 local lua_maps = require "lua_maps"
 local lua_selectors = require "lua_selectors"
-local script_search = require "lua_script_search"
-
-local MAX_ROUNDS = script_search.MAX_ROUNDS
-local attribute = script_search.attribute
-local each_tag = script_search.each_tag
-local unescape_tag = script_search.unescape_tag
-local unpack_source = script_search.unpack_source
 
 local FAIL_SYMBOL = 'GPT_FAIL'
 local BUSY_SYMBOL = 'GPT_BUSY'
@@ -250,8 +244,7 @@ local settings = {
     max_text = 500, -- characters of text per attachment
     max_urls = 10, -- links per attachment, and links inside documents
     max_url_length = 180,
-    max_scan_bytes = 524288, -- HTML source searched for links in scripts and base64 data
-    max_base64_blobs = 5, -- base64 data decoded per HTML or SVG attachment, nested data included
+    max_scan_bytes = 524288, -- HTML source searched for links that are written in one piece
     max_remote_scripts = 5, -- scripts loaded from other hosts, per HTML or SVG attachment
   },
 
@@ -1453,17 +1446,10 @@ local function html_notes(textpart, source)
   return notes
 end
 
--- What unpack_source() finds in an attachment. If the plugin remote_script is
--- loaded, it has searched the file already: its result is used, unless its
--- limits, shared by all files of the message, have left out what these allow.
--- `key` is "html" or "svg" and the id of the part
-local function unpack_part(task, key, source, max_blobs, rounds)
-  local done = (task:cache_get('remote_script_searched') or E)[key]
-  if done and done.bytes >= #source and (done.max_blobs >= max_blobs or #done.found.blobs < done.max_blobs) then
-    lua_util.debugm(N, task, 'use the search of remote_script for %s', key)
-    return done.found
-  end
-  return unpack_source(source, max_blobs, rounds)
+-- What the plugin remote_script has found in an attachment, see new_record()
+-- there; nil if it has not searched it. `kind` is "html" or "svg"
+local function search_result(task, kind, part)
+  return (task:cache_get('remote_script_searched') or E)[kind .. part:get_id()]
 end
 
 -- The address of a script if it is loaded from another host, as browsers read
@@ -1472,33 +1458,19 @@ local function remote_src(src)
   src = src:gsub('%c', ''):gsub('^%s+', ''):sub(1, 2048):gsub('%s+$', ''):gsub('\\', '/')
   local authority = src:match('^[Hh][Tt][Tt][Pp][Ss]?:/*([^/?#]+)') or src:match('^//+([^/?#]+)')
   local host = authority and authority:gsub('^.*@', '')
-  -- Quotes and + are left of code that puts an address together: such addresses
-  -- come from follow_strings(). {location.host} is no other host
+  -- Quotes and + are left of code that puts an address together: remote_script
+  -- lists such addresses as well. {location.host} is no other host
   if not host or host:find('["\'`%s+]') or host:find('location.host', 1, true) or src:find('["\'`]%s*%+') then
     return nil
   end
   return src
 end
 
--- Calls add(src) for each <script src=...> written in `text`. An SVG has the
--- address in href or xlink:href
-local function scan_script_tags(text, add)
-  each_tag(text, '[Ss][Cc][Rr][Ii][Pp][Tt]', function(tag)
-    local attrs = unescape_tag(tag)
-    local src = attribute(attrs, '[%s/"\'][Ss][Rr][Cc]') or attribute(attrs, '[%s/"\':][Hh][Rr][Ee][Ff]')
-    if src then
-      -- As the parser returns it, so that it is not listed twice
-      add((src:gsub('&amp;', '&')))
-    end
-  end)
-end
-
--- Returns a list of remote script addresses without duplicates, and the
--- function that adds a `src` to it
-local function script_list()
+-- The remote ones of the addresses of scripts, without duplicates
+local function remote_scripts(addresses)
   local found, seen = {}, {}
-  return found, function(src)
-    src = src and remote_src(src)
+  for _, address in ipairs(addresses) do
+    local src = remote_src(address)
     -- The SVG reader returns //host as https://host
     local key = src and src:gsub('^[Hh][Tt][Tt][Pp][Ss]?:', '')
     if key and not seen[key] then
@@ -1506,126 +1478,41 @@ local function script_list()
       found[#found + 1] = src
     end
   end
-end
-
--- Calls add(src) for the script tags the HTML parser has found
-local function parsed_script_tags(textpart, add)
-  local html = textpart:get_html()
-  if html then
-    html:foreach_tag('script', function(tag)
-      add(tag:get_attribute('src'))
-    end)
-  end
-end
-
--- Searches a source and what unpack_source() has found in it for remote scripts
-local function scan_scripts(source, unpacked, add)
-  scan_script_tags(source, add)
-  for _, texts in ipairs({ unpacked.blobs, unpacked.strings }) do
-    for _, text in ipairs(texts) do
-      scan_script_tags(text, add)
-    end
-  end
-  for _, src in ipairs(unpacked.srcs) do
-    add(src)
-  end
-end
-
--- The first `max_scan` bytes of an SVG part, unpacked if it is an SVGZ
-local function svg_source(part, max_scan)
-  local content = part:get_content()
-  if not content or content:len() < 2 then
-    return ''
-  end
-  if content:span(1, 2):str() == '\31\139' then
-    local ok, unpacked = pcall(rspamd_util.gzip_decompress, content, 4 * 1024 * 1024)
-    if not ok or not unpacked or unpacked:len() == 0 then
-      return ''
-    end
-    content = unpacked
-  end
-  return content:span(1, math.min(content:len(), max_scan)):str()
-end
-
--- What an SVG attachment loads from other hosts, nil if the part is none:
---   scripts: addresses found by the SVG reader of Rspamd (lua_content), in the
---     source, in base64 data and in HTML pages embedded in the SVG, which are
---     among its injected parts
---   unlisted: there are more, which the reader has only counted
---   unpacked: what unpack_source() has found in the source
---   hidden_code: base64 data in it is text with code or markup, not e.g. a
---     long id
---   sends_away: a script opens a page of another host, or puts an address
---     together
-local function read_svg(task, part, children, max_scan, max_blobs, rounds)
-  local data = lua_content.get_specific(part, task)
-  if type(data) ~= 'table' or data.tag ~= 'svg' then
-    return nil
-  end
-
-  local found, add = script_list()
-  local counted = 0
-  for _, resource in ipairs(data.resources or E) do
-    if resource.kind == 'script' then
-      counted = counted + 1
-      add(resource.url)
-    end
-  end
-
-  local source = svg_source(part, max_scan)
-  local unpacked = unpack_part(task, 'svg' .. part:get_id(), source, max_blobs, rounds)
-  scan_scripts(source, unpacked, add)
-  local unlisted = (data.external_scripts or 0) > math.max(counted, #found)
-
-  for _, child in ipairs(children or E) do
-    if child:is_html() then
-      parsed_script_tags(child, add)
-    end
-  end
-
-  local hidden_code, sends_away = false, false
-  for _, blob in ipairs(unpacked.blobs) do
-    if blob:find('[<(=]') and not blob:gsub('%s', ''):find('%c') then
-      hidden_code = true
-    end
-  end
-
-  for _, s in ipairs(unpacked.strings) do
-    sends_away = sends_away or s:lower():find('^https?:[/\\]') ~= nil
-  end
-  for _, addresses in ipairs({ unpacked.redirects, unpacked.opened, unpacked.sent }) do
-    for _, address in ipairs(addresses) do
-      sends_away = sends_away or remote_src(address) ~= nil
-    end
-  end
-
-  return {
-    scripts = found,
-    unlisted = unlisted,
-    unpacked = unpacked,
-    hidden_code = hidden_code,
-    sends_away = sends_away,
-  }
-end
-
--- Addresses of the scripts an HTML attachment loads from other hosts. The
--- parser reads the whole document and decodes entities, the search in the
--- text also finds tags written by a script or hidden in base64 strings
-local function html_remote_scripts(textpart, source, unpacked)
-  local found, add = script_list()
-  parsed_script_tags(textpart, add)
-  if source then
-    scan_scripts(source, unpacked, add)
-  end
-
   return found
+end
+
+-- Whether base64 data in an SVG is text with code or markup, not e.g. a long id
+local function has_hidden_code(result)
+  for _, blob in ipairs(result.blobs) do
+    if blob:find('[<(=]') and not blob:gsub('%s', ''):find('%c') then
+      return true
+    end
+  end
+  return false
+end
+
+-- Whether a script opens a page of another host, or puts an address together
+local function sends_away(result)
+  for _, s in ipairs(result.strings) do
+    if s:lower():find('^https?:[/\\]') then
+      return true
+    end
+  end
+  for _, addresses in ipairs({ result.redirects, result.opened, result.sent }) do
+    for _, address in ipairs(addresses) do
+      if remote_src(address) then
+        return true
+      end
+    end
+  end
+  return false
 end
 
 -- Links in an HTML source (nil for an SVG: its reader has them) that the
 -- parser does not see: in scripts, in base64 data and in strings a script puts
 -- together. Only links written with http(s)://, so that names such as
 -- `form.submit` in a script are not taken for host names
-local function add_source_urls(task, source, unpacked, add_url)
+local function add_source_urls(task, source, result, add_url)
   local pool = task:get_mempool()
   local hosts = {}
 
@@ -1647,14 +1534,16 @@ local function add_source_urls(task, source, unpacked, add_url)
   if source then
     scan(source, 'in the HTML source')
   end
-  for _, blob in ipairs(unpacked.blobs) do
+  for _, blob in ipairs(result.blobs) do
     scan(blob, 'decoded from base64')
   end
   -- "https://host.example/?id=" + id is listed already
-  for _, s in ipairs(unpacked.strings) do
+  for _, s in ipairs(result.strings) do
     scan(s, 'put together by a script', true)
   end
 end
+
+local NOTHING_FOUND = { scripts = {}, blobs = {}, strings = {}, redirects = {}, opened = {}, sent = {} }
 
 -- Returns the attachment block (nil if there is nothing to show) and the set
 -- of URLs it lists
@@ -1665,8 +1554,6 @@ local function build_attachment_context(task, sel_part)
   local max_urls = tonumber(ac.max_urls) or 10
   local max_url_length = tonumber(ac.max_url_length) or 180
   local max_scan = tonumber(ac.max_scan_bytes) or 524288
-  local max_blobs = tonumber(ac.max_base64_blobs) or 5
-  local rounds = { left = MAX_ROUNDS }
   local max_scripts = tonumber(ac.max_remote_scripts) or 5
   local max_name = tonumber((settings.metadata_context or E).max_filename_length) or 100
 
@@ -1700,14 +1587,13 @@ local function build_attachment_context(task, sel_part)
   for _, part in ipairs(task:get_parts() or E) do
     local tp = part:get_text()
     local children = injected[part:get_id()]
-    local svg
-    if part:is_attachment() and shown < max_attachments then
-      svg = read_svg(task, part, children, max_scan, max_blobs, rounds)
-    end
+    -- For any other file there is no such result
+    local svg = part:is_attachment() and search_result(task, 'svg', part)
+    local hides_code = svg and has_hidden_code(svg)
 
     -- An SVG may have nothing but a script: no text, so no injected part
     if part:is_attachment() and (tp or children or
-        svg and (#svg.scripts > 0 or svg.unlisted or svg.hidden_code or svg.sends_away)) then
+        svg and (hides_code or svg.unlisted or #remote_scripts(svg.scripts) > 0 or sends_away(svg))) then
       if shown >= max_attachments then
         omitted = omitted + 1
       else
@@ -1720,9 +1606,8 @@ local function build_attachment_context(task, sel_part)
 
         local seen, count, more = {}, 0, false
         local source
-        local unpacked = svg and svg.unpacked or { blobs = {}, strings = {}, srcs = {}, redirects = {}, opened = {}, sent = {} }
-        local scripts = svg and svg.scripts or {}
-        if svg and svg.hidden_code then
+        local result = svg or NOTHING_FOUND
+        if hides_code then
           add('  SVG: has code or markup hidden in base64 data')
         end
         if tp and tp:is_html() then
@@ -1732,14 +1617,18 @@ local function build_attachment_context(task, sel_part)
               raw = raw:span(1, max_scan)
             end
             source = raw:str()
-            unpacked = unpack_part(task, 'html' .. part:get_id(), source, max_blobs, rounds)
+          end
+          result = search_result(task, 'html', part)
+          if not result then
+            lua_util.debugm(N, task, 'remote_script has not searched part %s', part:get_id())
+            result = NOTHING_FOUND
           end
           local notes = html_notes(tp, source)
           add('  HTML: ' .. (#notes > 0 and table.concat(notes, ', ') or
             'no form, script or redirect found'))
-          scripts = html_remote_scripts(tp, source, unpacked)
         end
 
+        local scripts = remote_scripts(result.scripts)
         for i, src in ipairs(scripts) do
           if i > max_scripts then
             add(string.format('  ... and %d more remote scripts', #scripts - max_scripts))
@@ -1794,13 +1683,13 @@ local function build_attachment_context(task, sel_part)
         end
 
         -- First, so that they are listed as what they are
-        for _, address in ipairs(unpacked.redirects) do
+        for _, address in ipairs(result.redirects) do
           add_url(remote_src(address), 'script redirect')
         end
-        for _, address in ipairs(unpacked.opened) do
+        for _, address in ipairs(result.opened) do
           add_url(remote_src((address:gsub('&amp;', '&'))), 'clicked by a script')
         end
-        for _, address in ipairs(unpacked.sent) do
+        for _, address in ipairs(result.sent) do
           add_url(remote_src((address:gsub('&amp;', '&'))), 'form submitted by a script')
         end
         for _, url in ipairs(part:get_urls() or E) do
@@ -1811,7 +1700,7 @@ local function build_attachment_context(task, sel_part)
             add_url(url:get_text(), nil, url)
           end
         end
-        add_source_urls(task, source, unpacked, add_url)
+        add_source_urls(task, source, result, add_url)
 
         if more then
           add('  ... more links in this attachment not listed')
@@ -2256,6 +2145,13 @@ if opts then
 
   redis_params = lua_redis.parse_redis_server(N, opts)
   settings = lua_util.override_defaults(settings, opts)
+
+  local search_opts = rspamd_config:get_all_opt('remote_script')
+  if settings.attachment_context and settings.attachment_context.enabled and
+      (not search_opts or search_opts.enabled == false) then
+    rspamd_logger.warnx(rspamd_config, 'remote_script is not enabled: %s does not show remote scripts and ' ..
+      'hidden addresses of attachments', N)
+  end
 
   if settings.type ~= 'openai' then
     rspamd_logger.errx(rspamd_config, 'unsupported type "%s": %s talks to OpenAI-compatible endpoints only',
