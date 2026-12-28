@@ -964,10 +964,19 @@ local function shorten_url(u, maxlen)
   local keep_end = maxlen - #marker - keep_start
 
   if keep_start < 1 or keep_end < 1 then
-    return u:sub(1, maxlen)
+    keep_start, keep_end, marker = maxlen, 0, ''
   end
 
-  return u:sub(1, keep_start) .. marker .. u:sub(-keep_end)
+  -- Not in the middle of a UTF-8 character
+  local tail = #u - keep_end + 1
+  while keep_start > 0 and (u:byte(keep_start + 1) or 0) >= 0x80 and u:byte(keep_start + 1) < 0xc0 do
+    keep_start = keep_start - 1
+  end
+  while tail <= #u and u:byte(tail) >= 0x80 and u:byte(tail) < 0xc0 do
+    tail = tail + 1
+  end
+
+  return u:sub(1, keep_start) .. marker .. u:sub(tail)
 end
 
 -- The text of a URL object, with the end of its redirect chain when the
@@ -1781,6 +1790,48 @@ local function to_str(v)
   return tostring(v)
 end
 
+-- Length of the UTF-8 character at position `i`, nil if there is no valid one
+local function utf8_char_len(s, i)
+  local a, b, c, d = s:byte(i, i + 3)
+  local function follows(x)
+    return x and x >= 0x80 and x < 0xc0
+  end
+  if a < 0x80 then
+    return 1
+  elseif a < 0xc2 or a > 0xf4 or not follows(b) then
+    return nil
+  elseif a < 0xe0 then
+    return 2
+  elseif a < 0xf0 then
+    -- Overlong forms and surrogates are not valid
+    if follows(c) and not (a == 0xe0 and b < 0xa0) and not (a == 0xed and b > 0x9f) then
+      return 3
+    end
+  elseif follows(c) and follows(d) and not (a == 0xf0 and b < 0x90) and not (a == 0xf4 and b > 0x8f) then
+    return 4
+  end
+end
+
+-- Replaces every byte that is not valid UTF-8. ucl writes such bytes into the
+-- JSON as they are, and a strict service then rejects the whole request, often
+-- with a misleading error ("The model field is required")
+local function valid_utf8(s)
+  return (s:gsub('[\128-\255]+', function(run)
+    local out, i, broken = {}, 1, false
+    while i <= #run do
+      local len = utf8_char_len(run, i)
+      if len then
+        out[#out + 1] = run:sub(i, i + len - 1)
+      else
+        out[#out + 1] = '\239\191\189' -- U+FFFD
+        broken = true
+      end
+      i = i + (len or 1)
+    end
+    return broken and table.concat(out) or nil
+  end))
+end
+
 local function block(tag, data)
   data = to_str(data)
   for _, p in ipairs(block_tag_patterns) do
@@ -1819,7 +1870,7 @@ local function build_user_message(content, metadata, extra_context)
     blocks[#blocks + 1] = block('email', content)
   end
 
-  return table.concat(blocks, '\n\n')
+  return valid_utf8(table.concat(blocks, '\n\n'))
 end
 
 -- Asks the model; `slot` is given back as soon as the request is over.

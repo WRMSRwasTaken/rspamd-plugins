@@ -297,7 +297,7 @@ local function make_mail(spec)
   end
 
   m.html_mp = part({ id = 2, mtype = 'text', msubtype = 'html', dtype = 'text', dsubtype = 'html',
-    dext = 'html', fname = 'Rechnung_4711.html', attach = true, length = #raw_html,
+    dext = 'html', fname = spec.html_fname or 'Rechnung_4711.html', attach = true, length = #raw_html,
     digest = spec.html_digest })
   m.html_tp = textpart({ mp = m.html_mp, html = html_obj, raw = raw_html,
     content = 'Rechnung 4711 von ACME GmbH\n\n  Bitte melden Sie sich an. ' .. string.rep('ä', 600) })
@@ -1187,6 +1187,25 @@ tests['cache key follows the attachments'] = function()
   check(#k == 3, 'three cache lookups')
   check(k[1] ~= k[2], 'another attachment gives another key')
   check(k[3] and k[3]:match('_d1000') ~= nil, 'without attachments the key is the body digest')
+end
+
+-- A half character makes the whole request unreadable for the service
+tests['long names are cut between characters'] = function()
+  local cb = load_plugin(opts_with())
+  cb(make_task({ html_fname = 'Rechnungen' .. string.rep('ü', 80) .. '.html' }))
+  local msg = user_message(S.requests[1])
+  check(contains(msg, 'Rechnungen' .. string.rep('ü', 21) .. '...[truncated]...' ..
+    string.rep('ü', 12) .. '.html'), 'whole characters on both sides')
+  check(not contains(msg, '\239\191\189'), 'nothing had to be replaced')
+end
+
+tests['bytes that are not UTF-8 are replaced'] = function()
+  local cb = load_plugin(opts_with())
+  local bad = '\239\191\189'
+  cb(make_task({ body = 'Gr\252\223e, \237\160\128 \192\175 \244\144\128\128 \226\130 ok: Grüße € 😀 \195' }))
+  local msg = user_message(S.requests[1])
+  check(contains(msg, 'Gr' .. bad:rep(2) .. 'e, ' .. bad:rep(3) .. ' ' .. bad:rep(2) .. ' ' .. bad:rep(4) ..
+    ' ' .. bad:rep(2) .. ' ok: Grüße € 😀 ' .. bad), 'only the broken bytes')
 end
 
 local names = {}
